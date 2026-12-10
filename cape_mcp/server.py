@@ -601,6 +601,11 @@ async def verify_auth(token: str = "") -> str:
 
     return json.dumps({"authenticated": True, "message": "Token is valid.", "user": "Authenticated User"}, indent=2)
 
+from .ops import is_ops_enabled, register_ops_tools
+
+if is_ops_enabled():
+    register_ops_tools(mcp, check_mcp_enabled)
+
 if __name__ == "__main__":
     import argparse
 

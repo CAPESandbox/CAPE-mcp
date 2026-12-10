@@ -7,7 +7,7 @@ name = "cape-mcp"
 version = "0.1.0"
 description = "Model Context Protocol (MCP) server for CAPE Sandbox"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
     { name = "Kevin O'Reilly", email = "kev@capesandbox.com" },
