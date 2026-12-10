@@ -1,3 +1,5 @@
+FILE_REF_KEY = "sha256"
+
 perform_search_filters = {
     "info": 1,
     "virustotal_summary": 1,
