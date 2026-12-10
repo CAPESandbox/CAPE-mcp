@@ -9,13 +9,16 @@ templates with ``BatchMode=yes`` SSH (no arbitrary remote shell execution).
 from __future__ import annotations
 
 import asyncio
+import atexit
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import socket
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 
@@ -166,6 +169,123 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+class _ApiSshTunnel:
+    """Lazy, auto-reconnecting local SSH port forward for CAPE API v2."""
+
+    def __init__(self) -> None:
+        self._lock: Optional[asyncio.Lock] = None
+        self._proc: Optional[asyncio.subprocess.Process] = None
+        self._local_port: Optional[int] = None
+        self._spec: str = ""
+        atexit.register(self.close_sync)
+
+    def close_sync(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._local_port = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _pick_free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    @staticmethod
+    def _parse_tunnel_spec(spec: str) -> Tuple[str, int]:
+        raw = spec.strip()
+        if ":" in raw:
+            host, port_s = raw.rsplit(":", 1)
+            if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+                raise ValueError(f"Invalid CAPE_API_SSH_TUNNEL port: {spec!r}")
+            port = int(port_s)
+        else:
+            host, port = raw, 8000
+        host = host.strip()
+        if not host or not _SAFE_HOST_RE.match(host):
+            raise ValueError(f"Invalid CAPE_API_SSH_TUNNEL host: {spec!r}")
+        return host, port
+
+    async def ensure_started(self, spec: str) -> int:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if (
+                self._proc is not None
+                and self._proc.returncode is None
+                and self._local_port is not None
+                and self._spec == spec
+            ):
+                return self._local_port
+
+            self.close_sync()
+            host, remote_port = self._parse_tunnel_spec(spec)
+            local_port = self._pick_free_port()
+            target = f"{_get_ssh_user()}@{host}"
+            argv = [
+                "ssh",
+                "-N",
+                "-o", "ExitOnForwardFailure=yes",
+                *_build_ssh_base_args(is_scp=False),
+                "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+                target,
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+            # Wait up to 5s for local loopback forward to accept connections.
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while asyncio.get_running_loop().time() < deadline:
+                if proc.returncode is not None:
+                    err_b = await proc.stderr.read() if proc.stderr else b""
+                    raise RuntimeError(
+                        f"SSH API tunnel to {target} exited ({proc.returncode}): "
+                        f"{err_b.decode('utf-8', errors='replace').strip()}"
+                    )
+                try:
+                    reader, writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", local_port), timeout=0.25
+                    )
+                    writer.close()
+                    await writer.wait_closed()
+                    self._proc = proc
+                    self._local_port = local_port
+                    self._spec = spec
+                    return local_port
+                except OSError:
+                    await asyncio.sleep(0.1)
+
+            proc.terminate()
+            await proc.wait()
+            raise RuntimeError(f"Timed out waiting for SSH API tunnel to {target} on 127.0.0.1:{local_port}")
+
+
+_api_tunnel = _ApiSshTunnel()
+
+
+async def resolve_api_base_url(api_url: str) -> str:
+    """Return `api_url` unchanged unless `CAPE_API_SSH_TUNNEL` is set.
+
+    When `CAPE_API_SSH_TUNNEL` (e.g. `cape-main:8000`) is configured, lazily opens
+    a local SSH forward on `127.0.0.1:<ephemeral_port>` and rewrites only the
+    scheme/host/port while preserving the API path (e.g. `/apiv2`).
+    """
+    tunnel_spec = os.environ.get("CAPE_API_SSH_TUNNEL", "").strip()
+    if not tunnel_spec:
+        return api_url
+    local_port = await _api_tunnel.ensure_started(tunnel_spec)
+    parsed = urlparse(api_url)
+    path = parsed.path or "/apiv2"
+    return f"http://127.0.0.1:{local_port}{path}"
+
+
 def register_ops_tools(mcp: Any, check_enabled: Callable[[str], bool]) -> None:
     """Register opt-in SSH/deploy operations tools onto the FastMCP server."""
 
@@ -244,8 +364,10 @@ def register_ops_tools(mcp: Any, check_enabled: Callable[[str], bool]) -> None:
         cape_root = shlex.quote(_get_cape_root())
         venv_py = shlex.quote(_get_venv_python())
         py_snippet = (
-            "from lib.cuckoo.common.objects import File; "
+            "from lib.cuckoo.common.objects import File, HAVE_YARA_X; "
+            "assert HAVE_YARA_X, 'yara-x not available'; "
             "File.init_yara(raise_exception=True); "
+            "assert File.yara_initialized and 'binaries' in File.yara_rules and 'CAPE' in File.yara_rules; "
             "print('YARA_OK')"
         )
         remote_cmd = f"cd {cape_root} && {venv_py} -c {shlex.quote(py_snippet)}"
@@ -315,10 +437,12 @@ def register_ops_tools(mcp: Any, check_enabled: Callable[[str], bool]) -> None:
                 "stderr": err.strip()[-1000:],
             }, indent=2)
 
+        pkg_name = shlex.quote(local_whl.name.split("-", 1)[0])
         install_cmd = (
-            f"if command -v uv >/dev/null 2>&1; then "
-            f"uv pip install --python {q_py} {q_whl}; "
-            f"else {q_py} -m pip install --upgrade {q_whl}; fi"
+            f"UV_BIN=$(command -v uv 2>/dev/null || ([ -x /usr/local/bin/uv ] && echo /usr/local/bin/uv) || "
+            f"([ -x \"$HOME/.local/bin/uv\" ] && echo \"$HOME/.local/bin/uv\") || true); "
+            f"if [ -n \"$UV_BIN\" ]; then \"$UV_BIN\" pip install --python {q_py} --reinstall-package {pkg_name} {q_whl}; "
+            f"else {q_py} -m pip install --upgrade {q_whl} && {q_py} -m pip install --force-reinstall --no-deps {q_whl}; fi"
         )
         rc, inst_out, inst_err = await _ssh_exec(host, install_cmd, timeout=120.0)
         result: Dict[str, Any] = {
@@ -367,8 +491,8 @@ def register_ops_tools(mcp: Any, check_enabled: Callable[[str], bool]) -> None:
 
         q_svc = shlex.quote(service)
         cmd = (
-            f"sudo -n systemctl restart {q_svc} && sleep 2 && "
-            f"sudo -n systemctl is-active {q_svc} && "
+            f"sudo -n systemctl restart {q_svc} && sleep 5 && "
+            f"systemctl is-active {q_svc} && "
             f"journalctl -u {q_svc} -n 20 --no-pager"
         )
         rc, out, err = await _ssh_exec(host, cmd, timeout=45.0)

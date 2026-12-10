@@ -148,3 +148,26 @@ def test_ops_reprocess_and_deploy_dry_run_default(monkeypatch: pytest.MonkeyPatc
     assert res["dry_run"] is True
     assert "--dry-run" in captured[0]
     assert "--verify" in captured[0]
+
+
+def test_resolve_api_base_url_with_and_without_tunnel(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without CAPE_API_SSH_TUNNEL, API URL passes through untouched.
+    monkeypatch.delenv("CAPE_API_SSH_TUNNEL", raising=False)
+    assert asyncio.run(ops.resolve_api_base_url("http://10.0.0.5:8000/apiv2")) == "http://10.0.0.5:8000/apiv2"
+
+    # With CAPE_API_SSH_TUNNEL set, host/port is rewritten to loopback while preserving path.
+    monkeypatch.setenv("CAPE_API_SSH_TUNNEL", "cape-main:8000")
+
+    async def fake_ensure(spec: str) -> int:
+        assert spec == "cape-main:8000"
+        return 43210
+
+    monkeypatch.setattr(ops._api_tunnel, "ensure_started", fake_ensure)
+    assert asyncio.run(ops.resolve_api_base_url("https://cape.example/apiv2")) == "http://127.0.0.1:43210/apiv2"
+
+    # Invalid tunnel spec raises ValueError.
+    with pytest.raises(ValueError):
+        ops._ApiSshTunnel._parse_tunnel_spec("bad host;id:8000")
+    with pytest.raises(ValueError):
+        ops._ApiSshTunnel._parse_tunnel_spec("cape-main:99999")
+

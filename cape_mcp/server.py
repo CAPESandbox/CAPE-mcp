@@ -9,6 +9,7 @@ import httpx
 from fastmcp import FastMCP
 
 from .filters import lean_search_filters
+from .ops import is_ops_enabled, register_ops_tools, resolve_api_base_url
 from .utils import (
     search_term_map,
     perform_search_filters,
@@ -78,7 +79,8 @@ async def _request(method: str, endpoint: str, token: str = "", **kwargs) -> Any
         if not auth_token:
              return {"error": True, "message": "Authentication required but no token provided."}
 
-    url = f"{API_URL.rstrip('/')}/{endpoint.lstrip('/')}"
+    base_url = await resolve_api_base_url(API_URL)
+    url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
     async with httpx.AsyncClient() as client:
         try:
             response = await client.request(method, url, headers=get_headers(token), **kwargs)
@@ -109,7 +111,8 @@ async def _download_file(endpoint: str, destination: str, default_filename: str 
     if not os.path.isdir(destination):
          return json.dumps({"error": True, "message": "Destination directory does not exist"})
 
-    url = f"{API_URL.rstrip('/')}/{endpoint.lstrip('/')}"
+    base_url = await resolve_api_base_url(API_URL)
+    url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
     headers = get_headers(token)
 
     async with httpx.AsyncClient() as client:
@@ -600,8 +603,6 @@ async def verify_auth(token: str = "") -> str:
         return json.dumps({"authenticated": False, "message": "Invalid token or authentication failed.", "details": result}, indent=2)
 
     return json.dumps({"authenticated": True, "message": "Token is valid.", "user": "Authenticated User"}, indent=2)
-
-from .ops import is_ops_enabled, register_ops_tools
 
 if is_ops_enabled():
     register_ops_tools(mcp, check_mcp_enabled)

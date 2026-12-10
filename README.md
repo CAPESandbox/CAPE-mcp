@@ -58,4 +58,5 @@ Operations tools (`ops_list_nodes`, `ops_check_yara`, `ops_install_wheel`, `ops_
 *   `CAPE_ALLOWED_SERVICES`: Comma-separated allowlisted systemd services (default: `cape-processor,cape,cape-rooter,cape-web`).
 *   `CAPE_ALLOWED_WHEEL_DIR`: Optional local directory restriction for `ops_install_wheel`.
 *   `CAPE_DEPLOY_SCRIPT`: Optional path to local `deploy.sh` invoked by `ops_deploy` (defaults to `dry_run=true`).
+*   `CAPE_API_SSH_TUNNEL`: Optional `host[:remote_port]` (default port `8000`) to automatically manage a local SSH port-forward (`127.0.0.1:<ephemeral>` -> `127.0.0.1:<remote_port>`) for CAPE API v2 calls when the API is loopback-only or behind an SSO proxy. Leave unset when `CAPE_API_URL` is directly reachable.
 *   `CAPE_SSH_IDENTITY_FILE`, `CAPE_SSH_PORT`, `CAPE_SSH_CONTROL_PATH`, `CAPE_SSH_CONNECT_TIMEOUT`: Optional non-interactive SSH settings (`BatchMode=yes` is always enforced).
