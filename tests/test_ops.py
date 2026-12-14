@@ -171,3 +171,151 @@ def test_resolve_api_base_url_with_and_without_tunnel(monkeypatch: pytest.Monkey
     with pytest.raises(ValueError):
         ops._ApiSshTunnel._parse_tunnel_spec("cape-main:99999")
 
+
+def test_ops_fleet_health_detects_drift(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
+
+    async def fake_ssh(host: str, remote_cmd: str, timeout: float = 60.0) -> Tuple[int, str, str]:
+        return 0, (
+            "KERNEL=6.8.0-1070-gcp\n"
+            "BOOT=vmlinuz-6.8.0-1077-gcp\n"
+            "KERNELS=linux-image-6.8.0-1070-gcp,linux-image-6.8.0-1077-gcp,\n"
+            "REBOOT=yes\n"
+            "HELD=\n"
+            "QEMU=ii/9.2.0\n"
+            "UPGRADABLE=qemu,\n"
+            "APT_CACHE=64K\n"
+            "TCP_MIGRATE=0\n"
+            "DISK_ROOT=55% (120G free)\n"
+            "SVC=cape-web:disabled/activating\n"
+            "SVC=uwsgi:enabled/active\n"
+            "PORT8000=LISTEN 0 2056 0.0.0.0:8000 users:((\"uwsgi\",pid=10,fd=5))\n"
+        ), ""
+
+    monkeypatch.setattr(ops, "_ssh_exec", fake_ssh)
+    dummy = _DummyMCP()
+    ops.register_ops_tools(dummy, lambda _: True)
+
+    res = json.loads(asyncio.run(dummy.tools["ops_fleet_health"]()))
+    host_info = res["hosts"][0]
+    assert host_info["reachable"] is True
+    assert host_info["reboot_required"] is True
+    issues = " | ".join(host_info["issues"])
+    assert "qemu is installed but NOT held" in issues
+    assert "net.ipv4.tcp_migrate_req=0" in issues
+    assert "legacy uwsgi is listening on port 8000" in issues
+    assert "cape-web is disabled/activating" in issues
+    assert "multiple kernels installed" in issues
+
+
+def test_ops_service_action_and_legacy_uwsgi_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
+    calls: List[str] = []
+
+    async def fake_ssh(host: str, remote_cmd: str, timeout: float = 60.0) -> Tuple[int, str, str]:
+        calls.append(remote_cmd)
+        return 0, "ENABLED=disabled\nACTIVE=inactive\n", ""
+
+    monkeypatch.setattr(ops, "_ssh_exec", fake_ssh)
+    dummy = _DummyMCP()
+    ops.register_ops_tools(dummy, lambda _: True)
+
+    # Legacy uwsgi cannot be started or enabled
+    bad_uwsgi = json.loads(asyncio.run(dummy.tools["ops_service_action"]("worker-1", "uwsgi", "start")))
+    assert "only allows status/stop/disable" in bad_uwsgi["error"]
+
+    # Legacy uwsgi can be disabled
+    ok_uwsgi = json.loads(asyncio.run(dummy.tools["ops_service_action"]("worker-1", "uwsgi", "disable")))
+    assert ok_uwsgi["ok"] is True
+    assert "systemctl disable uwsgi" in calls[-1]
+
+    # New allowlisted services (cape-dist, cape-pubsub) accepted
+    ok_dist = json.loads(asyncio.run(dummy.tools["ops_service_action"]("worker-1", "cape-dist", "enable")))
+    assert ok_dist["ok"] is True
+    assert "systemctl enable cape-dist" in calls[-1]
+
+
+def test_host_admin_and_disabled_ops_toggles(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CAPE_ENABLE_HOST_ADMIN_TOOLS", raising=False)
+    monkeypatch.delenv("CAPE_DISABLED_OPS_TOOLS", raising=False)
+    dummy = _DummyMCP()
+    ops.register_ops_tools(dummy, lambda _: True)
+    assert "ops_fleet_health" in dummy.tools
+    assert "ops_patch_host" not in dummy.tools
+    assert "ops_reboot_host" not in dummy.tools
+    assert "ops_ensure_sysctl" not in dummy.tools
+
+    monkeypatch.setenv("CAPE_ENABLE_HOST_ADMIN_TOOLS", "true")
+    monkeypatch.setenv("CAPE_DISABLED_OPS_TOOLS", "ops_reboot_host,ops_deploy")
+    dummy2 = _DummyMCP()
+    ops.register_ops_tools(dummy2, lambda _: True)
+    assert "ops_patch_host" in dummy2.tools
+    assert "ops_ensure_sysctl" in dummy2.tools
+    assert "ops_reboot_host" not in dummy2.tools
+    assert "ops_deploy" not in dummy2.tools
+
+
+def test_ops_patch_host_refuses_unheld_qemu(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
+    monkeypatch.setenv("CAPE_ENABLE_HOST_ADMIN_TOOLS", "true")
+
+    async def fake_ssh(host: str, remote_cmd: str, timeout: float = 60.0) -> Tuple[int, str, str]:
+        if "QEMU_STATE=" in remote_cmd:
+            return 0, "QEMU_STATE=ii\nRUNNING=6.8.0-1070-gcp\nKERNELS=linux-image-6.8.0-1070-gcp,\n", ""
+        raise AssertionError(f"Should not execute apt-get when qemu is unheld: {remote_cmd}")
+
+    monkeypatch.setattr(ops, "_ssh_exec", fake_ssh)
+    dummy = _DummyMCP()
+    ops.register_ops_tools(dummy, lambda _: True)
+
+    res = json.loads(asyncio.run(dummy.tools["ops_patch_host"]("worker-1", dry_run=False)))
+    assert res["ok"] is False
+    assert "qemu is installed but NOT held" in res["error"]
+
+
+def test_ops_patch_host_custom_kernel_packages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
+    monkeypatch.setenv("CAPE_ENABLE_HOST_ADMIN_TOOLS", "true")
+    monkeypatch.setenv("CAPE_KERNEL_PACKAGES", "linux-generic,linux-headers-generic")
+    calls: List[str] = []
+
+    async def fake_ssh(host: str, remote_cmd: str, timeout: float = 60.0) -> Tuple[int, str, str]:
+        calls.append(remote_cmd)
+        if "QEMU_STATE=" in remote_cmd:
+            return 0, "QEMU_STATE=hi\nRUNNING=6.8.0-1070-generic\nKERNELS=linux-image-6.8.0-1070-generic,\n", ""
+        return 0, "ok\n", ""
+
+    monkeypatch.setattr(ops, "_ssh_exec", fake_ssh)
+    dummy = _DummyMCP()
+    ops.register_ops_tools(dummy, lambda _: True)
+
+    res = json.loads(asyncio.run(dummy.tools["ops_patch_host"]("worker-1", stage_kernel=True, dry_run=False)))
+    assert res["ok"] is True
+    assert "linux-generic linux-headers-generic" in calls[-1]
+
+
+def test_ops_ensure_sysctl_and_reboot_no_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
+    monkeypatch.setenv("CAPE_ENABLE_HOST_ADMIN_TOOLS", "true")
+    calls: List[str] = []
+
+    async def fake_ssh(host: str, remote_cmd: str, timeout: float = 60.0) -> Tuple[int, str, str]:
+        calls.append(remote_cmd)
+        if "tcp_migrate_req" in remote_cmd:
+            return 0, "net.ipv4.tcp_migrate_req = 1\n1\n", ""
+        return 0, "Running timer\n", ""
+
+    monkeypatch.setattr(ops, "_ssh_exec", fake_ssh)
+    dummy = _DummyMCP()
+    ops.register_ops_tools(dummy, lambda _: True)
+
+    sys_res = json.loads(asyncio.run(dummy.tools["ops_ensure_sysctl"]("worker-1")))
+    assert sys_res["ok"] is True
+    assert sys_res["tcp_migrate_req"] == "1"
+
+    reb_res = json.loads(asyncio.run(dummy.tools["ops_reboot_host"]("worker-1", wait_and_verify=False)))
+    assert reb_res["ok"] is True
+    assert reb_res["reboot_scheduled"] is True
+    assert "systemd-run --on-active=2s systemctl reboot" in calls[-1]
+
+
