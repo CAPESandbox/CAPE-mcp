@@ -284,7 +284,7 @@ class _ApiSshTunnel:
             self.close_sync()
             host, remote_port = self._parse_tunnel_spec(spec)
             local_port = self._pick_free_port()
-            target = f"{_get_ssh_user()}@{host}"
+            target = _format_ssh_target(host)
             argv = [
                 "ssh",
                 "-N",
