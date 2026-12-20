@@ -172,6 +172,49 @@ def test_resolve_api_base_url_with_and_without_tunnel(monkeypatch: pytest.Monkey
         ops._ApiSshTunnel._parse_tunnel_spec("cape-main:99999")
 
 
+def test_api_ssh_tunnel_formats_target_for_auto_and_explicit_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_argvs: List[Tuple[str, ...]] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    class _FakeWriter:
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    async def fake_exec(*argv: str, **kwargs: Any) -> _FakeProc:
+        captured_argvs.append(argv)
+        return _FakeProc()
+
+    async def fake_open_connection(host: str, port: int) -> Tuple[None, _FakeWriter]:
+        return None, _FakeWriter()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    monkeypatch.delenv("CAPE_SSH_CONTROL_PATH", raising=False)
+
+    tunnel = ops._ApiSshTunnel()
+    monkeypatch.setenv("CAPE_SSH_USER", "auto")
+    asyncio.run(tunnel.ensure_started("cape-main:8000"))
+    assert captured_argvs[-1][-1] == "cape-main"
+
+    tunnel.close_sync()
+    monkeypatch.setenv("CAPE_SSH_USER", "cape")
+    asyncio.run(tunnel.ensure_started("cape-main:8000"))
+    assert captured_argvs[-1][-1] == "cape@cape-main"
+    tunnel.close_sync()
+
+
 def test_ops_fleet_health_detects_drift(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
 
