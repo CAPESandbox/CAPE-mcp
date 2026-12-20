@@ -3,6 +3,7 @@ import os
 import sys
 import mimetypes
 import re
+from pathlib import Path
 from typing import Any, Dict
 
 import httpx
@@ -155,6 +156,53 @@ def _build_submission_data(**kwargs) -> Dict[str, str]:
             data[key] = value
     return data
 
+async def _submit_multipart(
+    endpoint: str,
+    file_path: str,
+    data: Dict[str, str],
+    token: str = "",
+) -> str:
+    """Validate submission path containment and POST a multipart file via the resolved API URL."""
+    if is_auth_required():
+        auth_token = token if token else API_TOKEN
+        if not auth_token:
+            return json.dumps({"error": True, "message": "Authentication required but no token provided."})
+
+    resolved_allowed_dir = Path(ALLOWED_SUBMISSION_DIR).expanduser().resolve()
+    resolved_file_path = Path(file_path).expanduser().resolve()
+
+    if not resolved_file_path.is_relative_to(resolved_allowed_dir):
+        return json.dumps({
+            "error": True,
+            "message": f"Security Violation: File submission is restricted to {resolved_allowed_dir}",
+        })
+
+    if not resolved_file_path.is_file():
+        return json.dumps({"error": True, "message": "File not found"})
+
+    filename = resolved_file_path.name
+    mime_type, _ = mimetypes.guess_type(str(resolved_file_path))
+    if not mime_type:
+        mime_type = "application/octet-stream"
+
+    base_url = await resolve_api_base_url(API_URL)
+    url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
+
+    async with httpx.AsyncClient() as client:
+        try:
+            with open(resolved_file_path, "rb") as f:
+                files = {"file": (filename, f, mime_type)}
+                response = await client.post(url, data=data, files=files, headers=get_headers(token))
+                try:
+                    result = response.json()
+                except json.JSONDecodeError:
+                    result = {"error": response.status_code >= 400, "data": response.text}
+        except Exception as e:
+            result = {"error": True, "message": str(e)}
+
+    return json.dumps(result, indent=2)
+
+
 # --- Tasks Creation ---
 
 @mcp_tool("filecreate")
@@ -176,52 +224,13 @@ async def submit_file(
     """
     Submit a local file for analysis.
     """
-    # Auth Check (Manual check needed here because we stream file)
-    if is_auth_required():
-        auth_token = token if token else API_TOKEN
-        if not auth_token:
-             return json.dumps({"error": True, "message": "Authentication required but no token provided."})
-
-    if not os.path.exists(file_path):
-        return json.dumps({"error": True, "message": "File not found"})
-
-    # Security check: Ensure file is within allowed directory
-    abs_file_path = os.path.abspath(file_path)
-    abs_allowed_dir = os.path.abspath(ALLOWED_SUBMISSION_DIR)
-
-    if not abs_file_path.startswith(abs_allowed_dir):
-        return json.dumps({
-            "error": True,
-            "message": f"Security Violation: File submission is restricted to {abs_allowed_dir}"
-        })
-
-    filename = os.path.basename(file_path)
-    mime_type, _ = mimetypes.guess_type(file_path)
-    if not mime_type:
-        mime_type = "application/octet-stream"
-
     data = _build_submission_data(
         machine=machine, package=package, options=options, tags=tags,
         priority=priority, timeout=timeout, platform=platform,
         memory=memory, enforce_timeout=enforce_timeout, clock=clock,
         custom=custom
     )
-
-    url = f"{API_URL.rstrip('/')}/tasks/create/file/"
-
-    async with httpx.AsyncClient() as client:
-        try:
-            with open(file_path, "rb") as f:
-                files = {"file": (filename, f, mime_type)}
-                response = await client.post(url, data=data, files=files, headers=get_headers(token))
-                try:
-                    result = response.json()
-                except json.JSONDecodeError:
-                    result = {"error": response.status_code >= 400, "data": response.text}
-        except Exception as e:
-            result = {"error": True, "message": str(e)}
-
-    return json.dumps(result, indent=2)
+    return await _submit_multipart("tasks/create/file/", file_path, data, token=token)
 
 @mcp_tool("urlcreate")
 async def submit_url(
@@ -278,47 +287,8 @@ async def submit_static(
     token: str = ""
 ) -> str:
     """Submit a file for static extraction only."""
-    # Auth Check (Manual check needed here because we stream file)
-    if is_auth_required():
-        auth_token = token if token else API_TOKEN
-        if not auth_token:
-             return json.dumps({"error": True, "message": "Authentication required but no token provided."})
-
-    if not os.path.exists(file_path):
-        return json.dumps({"error": True, "message": "File not found"})
-
-    # Security check: Ensure file is within allowed directory
-    abs_file_path = os.path.abspath(file_path)
-    abs_allowed_dir = os.path.abspath(ALLOWED_SUBMISSION_DIR)
-
-    if not abs_file_path.startswith(abs_allowed_dir):
-        return json.dumps({
-            "error": True,
-            "message": f"Security Violation: File submission is restricted to {abs_allowed_dir}"
-        })
-
-    filename = os.path.basename(file_path)
-    mime_type, _ = mimetypes.guess_type(file_path)
-    if not mime_type:
-        mime_type = "application/octet-stream"
-
     data = _build_submission_data(priority=priority, options=options)
-
-    url = f"{API_URL.rstrip('/')}/tasks/create/static/"
-
-    async with httpx.AsyncClient() as client:
-        try:
-            with open(file_path, "rb") as f:
-                files = {"file": (filename, f, mime_type)}
-                response = await client.post(url, data=data, files=files, headers=get_headers(token))
-                try:
-                    result = response.json()
-                except json.JSONDecodeError:
-                    result = {"error": response.status_code >= 400, "data": response.text}
-        except Exception as e:
-            result = {"error": True, "message": str(e)}
-
-    return json.dumps(result, indent=2)
+    return await _submit_multipart("tasks/create/static/", file_path, data, token=token)
 
 # --- Task Management & Search ---
 
