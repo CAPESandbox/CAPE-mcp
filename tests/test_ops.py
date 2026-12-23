@@ -53,6 +53,8 @@ def test_host_allowlist_and_injection_rejected(monkeypatch: pytest.MonkeyPatch) 
 
 def test_ops_check_yara_success(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CAPE_SSH_HOSTS", "worker-1")
+    monkeypatch.setenv("CAPE_SSH_USER", "cape")
+    monkeypatch.delenv("CAPE_USER", raising=False)
     monkeypatch.setenv("CAPE_ROOT", "/opt/CAPEv2")
     monkeypatch.setenv("CAPE_VENV_PYTHON", "/opt/CAPEv2/.venv/bin/python")
     calls: List[Tuple[str, str]] = []
@@ -69,6 +71,22 @@ def test_ops_check_yara_success(monkeypatch: pytest.MonkeyPatch) -> None:
     assert res["ok"] is True
     assert calls[0][0] == "worker-1"
     assert "File.init_yara(raise_exception=True)" in calls[0][1]
+    assert "sudo" not in calls[0][1]
+
+    # When SSH user differs (or is auto), wrap with sudo -n -u <CAPE_USER> -H sh -c
+    monkeypatch.setenv("CAPE_SSH_USER", "auto")
+    res_auto = json.loads(asyncio.run(dummy.tools["ops_check_yara"]("worker-1")))
+    assert res_auto["ok"] is True
+    assert "sudo -n -u cape -H sh -c" in calls[1][1]
+
+    # Custom CAPE_USER is honored; invalid syntax falls back to cape
+    monkeypatch.setenv("CAPE_USER", "cuckoo")
+    asyncio.run(dummy.tools["ops_check_yara"]("worker-1"))
+    assert "sudo -n -u cuckoo -H sh -c" in calls[2][1]
+
+    monkeypatch.setenv("CAPE_USER", "cape;id")
+    asyncio.run(dummy.tools["ops_check_yara"]("worker-1"))
+    assert "sudo -n -u cape -H sh -c" in calls[3][1]
 
 
 def test_ops_install_wheel_flow_and_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -212,6 +230,15 @@ def test_api_ssh_tunnel_formats_target_for_auto_and_explicit_user(monkeypatch: p
     monkeypatch.setenv("CAPE_SSH_USER", "cape")
     asyncio.run(tunnel.ensure_started("cape-main:8000"))
     assert captured_argvs[-1][-1] == "cape@cape-main"
+    tunnel.close_sync()
+
+    # Even with CAPE_SSH_CONTROL_PATH set, ControlMaster=no and ControlPath=none must precede
+    # ControlMaster=auto / ControlPath=<path> (OpenSSH first-match-wins) so ssh -N stays attached.
+    monkeypatch.setenv("CAPE_SSH_CONTROL_PATH", "~/.ssh/c-%C")
+    asyncio.run(tunnel.ensure_started("cape-main:8000"))
+    argv = list(captured_argvs[-1])
+    assert argv.index("ControlMaster=no") < argv.index("ControlMaster=auto")
+    assert argv.index("ControlPath=none") < argv.index("ControlPath=~/.ssh/c-%C")
     tunnel.close_sync()
 
 

@@ -57,6 +57,7 @@ Host-level OS administration tools (`ops_patch_host`, `ops_reboot_host`, `ops_en
 *   `CAPE_SSH_HOSTS`: Comma-separated host allowlist (required unless `CAPE_DISTRIBUTED_API_URL` is set).
 *   `CAPE_DISTRIBUTED_API_URL`: Optional CAPE distributed `/node` endpoint to merge into the host allowlist.
 *   `CAPE_SSH_USER`: SSH username (default: `cape`; set to `auto` to use the `User` from `~/.ssh/config`).
+*   `CAPE_USER`: Remote CAPE service user for `ops_check_yara` via `sudo -n -u` when the SSH user differs (default: `cape`).
 *   `CAPE_SSH_MAX_CONCURRENCY`: Max concurrent SSH probes for fleet tools (default: `3`).
 *   `CAPE_ROOT`: Remote CAPE root directory (default: `/opt/CAPEv2`).
 *   `CAPE_VENV_PYTHON`: Remote virtualenv Python path (default: `<CAPE_ROOT>/.venv/bin/python`).
