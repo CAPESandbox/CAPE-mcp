@@ -91,6 +91,13 @@ def _get_ssh_user() -> str:
     return raw or "cape"
 
 
+def _get_cape_user() -> str:
+    raw = os.environ.get("CAPE_USER", "cape").strip()
+    if raw and _SAFE_FILENAME_RE.match(raw):
+        return raw
+    return "cape"
+
+
 def _get_cape_root() -> str:
     return os.environ.get("CAPE_ROOT", "/opt/CAPEv2").rstrip("/") or "/opt/CAPEv2"
 
@@ -289,6 +296,10 @@ class _ApiSshTunnel:
                 "ssh",
                 "-N",
                 "-o", "ExitOnForwardFailure=yes",
+                # Disable ControlMaster/ControlPersist (OpenSSH is first-match-wins) so the
+                # foreground -N -L tunnel stays attached to self._proc instead of exiting 0.
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
                 *_build_ssh_base_args(is_scp=False),
                 "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
                 target,
@@ -442,7 +453,16 @@ def register_ops_tools(mcp: Any, check_enabled: Callable[[str], bool]) -> None:
             "assert File.yara_initialized and 'binaries' in File.yara_rules and 'CAPE' in File.yara_rules; "
             "print('YARA_OK')"
         )
-        remote_cmd = f"cd {cape_root} && {venv_py} -c {shlex.quote(py_snippet)}"
+        inner_cmd = f"cd {cape_root} && {venv_py} -c {shlex.quote(py_snippet)}"
+        cape_user = _get_cape_user()
+        if _get_ssh_user() == cape_user:
+            remote_cmd = inner_cmd
+        else:
+            q_user = shlex.quote(cape_user)
+            remote_cmd = (
+                f'if [ "$(id -un)" = {q_user} ]; then {inner_cmd}; '
+                f"else sudo -n -u {q_user} -H sh -c {shlex.quote(inner_cmd)}; fi"
+            )
         rc, out, err = await _ssh_exec(host, remote_cmd, timeout=60.0)
         return json.dumps({
             "host": host,
